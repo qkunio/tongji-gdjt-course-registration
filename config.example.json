@@ -1,0 +1,35 @@
+{
+  "session": {
+    "_说明": "微信授权后由学校服务器下发的两个会话 Cookie，见 README「获取会话」",
+    "pg_asp_session_id": "在这里填入 PG.ASP.Session.ID 的值",
+    "pg_asp_weixin_code_id": "在这里填入 PG.ASP.WeiXinCode.ID 的值"
+  },
+  "filter": {
+    "_说明": "抢课范围。campuses 可选: 嘉定/四平路/沪西/沪北(可多个); levels 可选: 校级/院级(可多个)",
+    "campuses": ["嘉定"],
+    "levels": ["院级"]
+  },
+  "targets": [
+    {
+      "_说明": "可选：优先目标，按顺序抢。data_id 精确匹配，keyword 标题模糊匹配。不需要可留空数组",
+      "data_id": "example-data-id-1",
+      "keyword": "讲座标题关键词1"
+    },
+    {
+      "data_id": "example-data-id-2",
+      "keyword": "讲座标题关键词2"
+    }
+  ],
+  "grab": {
+    "advance_prepare_seconds": 180,
+    "retry_interval_seconds": 0.35,
+    "max_retry": 200,
+    "confirm_timeout_seconds": 20,
+    "cooldown_between_targets_seconds": 181
+  },
+  "notify": {
+    "_说明": "抢到/失败时的推送通知，不需要可留空",
+    "bark_url": "",
+    "serverchan_url": ""
+  }
+}

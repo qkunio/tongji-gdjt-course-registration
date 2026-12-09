@@ -1,0 +1,24 @@
+# 敏感与运行态文件，永不入库
+config.json
+report.json
+state/
+logs/
+backups/
+auth/
+*.db
+.autobook.lock
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+
+# 抓包运行态
+mac-capture/login-candidate.json
+mac-capture/login-dns.json
+mac-capture/login-capture-stop
+login-candidate.json
+login-dns.json
+login-capture-stop
+
+# 私有
+private-delivery/
