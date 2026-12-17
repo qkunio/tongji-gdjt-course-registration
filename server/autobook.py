@@ -31,11 +31,27 @@ def allowed_level_codes(cfg):
     names=cfg.get('filter',{}).get('levels',['院级'])
     return tuple(LEVEL_CODES.get(str(n).strip(),str(n).strip()) for n in names) or ('2',)
 
-def candidate(row,now=None,levels=('2',)):
+def parse_min_lecture_time(value):
+    if value is None:return None
+    text=str(value).strip()
+    if not text:return None
+    if len(text)==10 and text[4]=='-' and text[7]=='-':
+        text+=' 00:00:00'
+    return timestamp(text)
+
+def lecture_time_allowed(row,min_lecture_time):
+    if min_lecture_time is None:return True
+    start=row.get('LectureTimeStart')
+    if not start:return False
+    try:return timestamp(start)>=min_lecture_time
+    except (ValueError,TypeError):return False
+
+def candidate(row,now=None,levels=('2',),min_lecture_time=None):
     now=time.time() if now is None else now
     try:
         return (str(row.get('ClassLevel')) in levels and int(row.get('LectureHallStatus',0)) in (1,3)
-                and timestamp(row['LectureTimeEnd'])>now and timestamp(row['TimeSigningUp'])>0)
+                and timestamp(row['LectureTimeEnd'])>now and timestamp(row['TimeSigningUp'])>0
+                and lecture_time_allowed(row,min_lecture_time))
     except (ValueError,TypeError,KeyError):return False
 
 def retry_delay(row, now=None):
@@ -52,9 +68,9 @@ class Ledger:
         self.db.execute("UPDATE lectures SET state='uncertain',reason='restart_reconcile',next_check=0 WHERE state='inflight'")
         self.db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY,value TEXT)')
         version=self.db.execute("SELECT value FROM metadata WHERE key='policy_version'").fetchone()
-        if not version or version[0]!='policy-v3-configurable-filter':
+        if not version or version[0]!='policy-v4-min-lecture-time':
             self.db.execute("UPDATE lectures SET next_check=0 WHERE state NOT IN ('won','inflight','uncertain')")
-            self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('policy_version','policy-v3-configurable-filter')")
+            self.db.execute("INSERT OR REPLACE INTO metadata VALUES ('policy_version','policy-v4-min-lecture-time')")
         self.db.commit()
     def put(self,row,state,reason='',next_check=0):
         self.db.execute('INSERT OR REPLACE INTO lectures VALUES (?,?,?,?,?,?)',(row['DataId'],json.dumps(row,ensure_ascii=False),state,reason,time.time(),next_check));self.db.commit()
@@ -72,7 +88,7 @@ def qualification(client,did):
     if '满' in msg:return 'full','capacity_full'
     return 'retry','credential_not_ready'
 
-def attempt(client,row,sleep=time.sleep,confirm_attempts=30,campuses=('嘉定',),levels=('2',)):
+def attempt(client,row,sleep=time.sleep,confirm_attempts=30,campuses=('嘉定',),levels=('2',),min_lecture_time=None):
     did=row['DataId'];d=client.get_lecture_detail(did)
     if d.get('state')!='success':return {'state':'retry','reason':'detail_unavailable'}
     detail=d.get('data') or {}
@@ -80,6 +96,8 @@ def attempt(client,row,sleep=time.sleep,confirm_attempts=30,campuses=('嘉定',)
         return {'state':'excluded','reason':'level_not_selected'}
     if not str(detail.get('CampusCodeName') or '').strip():return {'state':'retry','reason':'campus_temporarily_unavailable'}
     if not campus_allowed(detail,campuses):return {'state':'excluded','reason':'campus_not_selected'}
+    if min_lecture_time is not None and not lecture_time_allowed({'LectureTimeStart':detail.get('LectureTimeStart') or row.get('LectureTimeStart')},min_lecture_time):
+        return {'state':'excluded','reason':'before_min_lecture_time'}
     if detail.get('XSSigningUp'):return {'state':'won','reason':'already_registered'}
     if str(detail.get('LectureHallStatus')) in ('2','4'):return {'state':'full','reason':'full_or_ended'}
     state,code=qualification(client,did)
@@ -115,13 +133,14 @@ class Runner:
         self.ledger=Ledger(self.root/'state/lectures.db');self.pool=ThreadPoolExecutor(max_workers=32)
         self.auth_pool=ThreadPoolExecutor(max_workers=1);self.renewal_future=None;self.renewal_forced=False
         self.futures={};self.offset=0;self.last_scan=0;self.last_health=0;self.last_report=0;self.last_renewal=0
-        self.campuses=['嘉定'];self.levels=('2',)
+        self.campuses=['嘉定'];self.levels=('2',);self.min_lecture_time=None
         self.status={'host':socket.gethostname(),'mode':'active' if execute else 'observe','authentication':'unknown','scan':'not_started'}
     def load_filter(self):
         try:
             cfg=load_config(self.config);f=cfg.get('filter',{})
             self.campuses=list(f.get('campuses',['嘉定']))
             self.levels=allowed_level_codes(cfg)
+            self.min_lecture_time=parse_min_lecture_time(f.get('min_lecture_time'))
         except Exception:pass
     def client(self,recover=True):
         cfg=load_config(self.config)
@@ -134,36 +153,49 @@ class Runner:
     def scan(self):
         self.load_filter()
         client=self.client(recover=False);rows={}
-        for status in (1,3):
+        for status in (1,3,2):
             for page in range(1,101):
                 r=client.get_lecture_list(page=page,page_size=50,status=status)
                 if r.get('state')!='success':raise RuntimeError('list_not_authenticated')
                 batch=(r.get('data') or {}).get('row',[])
-                rows.update({x['DataId']:x for x in batch})
+                for x in batch:rows.setdefault(x['DataId'],x)
                 if len(batch)<50:break
             else:raise RuntimeError('pagination_limit')
         self.offset=client.server_offset
         now=time.time();self.status.update(scan='ok',last_scan_at=now,discovered=len(rows))
         for row in rows.values():
-            if not candidate(row,now,self.levels):continue
+            # List responses omit LectureTimeEnd. Apply the complete policy only after fetching detail.
+            if str(row.get('ClassLevel')) not in self.levels:continue
+            if str(row.get('LectureHallStatus')) not in ('1','2','3'):continue
+            if row.get('LectureTimeStart') and not lecture_time_allowed(row,self.min_lecture_time):continue
             old=self.ledger.get(row['DataId'])
             if old and old['state'] in ('won','inflight','uncertain'):continue
-            if old and old['next_check']>now:continue
-            detail=client.get_lecture_detail(row['DataId'])
+            reopened=old and old['state']=='full' and str(row.get('LectureHallStatus'))=='1'
+            if old and old['next_check']>now and not reopened:continue
+            try:detail=client.get_lecture_detail(row['DataId'])
+            except OSError:continue
             if detail.get('state')!='success':continue
             detail_data=detail.get('data') or {}
-            row.update({k:detail_data[k] for k in ('CampusCode','CampusCodeName','Venue','LectureTimeEnd','TimeSigningUp','ClassLevel','ClassLevelName','LectureHallStatus') if k in detail_data})
+            row.update({k:detail_data[k] for k in ('CampusCode','CampusCodeName','Venue','LectureTimeStart','LectureTimeEnd','TimeSigningUp','ClassLevel','ClassLevelName','LectureHallStatus') if k in detail_data})
             if not str(row.get('CampusCodeName') or '').strip():
                 self.ledger.put(row,'retry','campus_temporarily_unavailable',now+retry_delay(row,now));continue
             if not campus_allowed(row,self.campuses):
                 self.ledger.put(row,'excluded','campus_not_selected',now+3600);continue
             if str(row.get('ClassLevel')) not in self.levels:
                 self.ledger.put(row,'excluded','level_not_selected',now+3600);continue
+            if not lecture_time_allowed(row,self.min_lecture_time):
+                self.ledger.put(row,'excluded','before_min_lecture_time',now+3600);continue
             if detail_data.get('XSSigningUp'):
                 self.ledger.put(row,'won','already_registered');continue
-            if not candidate(row,now,self.levels):
+            if str(row.get('LectureHallStatus'))=='2':
+                self.ledger.put(row,'full','capacity_full',now+900);continue
+            if not row.get('LectureTimeEnd'):
+                self.ledger.put(row,'excluded','missing_end_time',now+30);continue
+            if not candidate(row,now,self.levels,self.min_lecture_time):
                 state='full' if str(row.get('LectureHallStatus')) in ('2','4') else 'excluded'
                 self.ledger.put(row,state,'full_or_ended' if state=='full' else 'no_longer_active',now+60);continue
+            if timestamp(row['TimeSigningUp'])-now-self.offset>180:
+                self.ledger.put(row,'queued','awaiting_opening');continue
             try:state,reason=qualification(client,row['DataId'])
             except OSError as error:
                 self.ledger.put(row,'retry','qualification_'+type(error).__name__+'_'+str(getattr(error,'code','network')),now+retry_delay(row,now));continue
@@ -183,16 +215,17 @@ class Runner:
         now=time.time()+self.offset
         for rec in self.ledger.rows():
             if rec['state'] not in ('queued','retry','needs_verification','cooldown') or rec['id'] in self.futures:continue
-            if not candidate(rec['row'],levels=self.levels):
+            if not candidate(rec['row'],levels=self.levels,min_lecture_time=self.min_lecture_time):
                 state='full' if str(rec['row'].get('LectureHallStatus')) in ('2','4') else 'excluded'
-                self.ledger.put(rec['row'],state,'full_or_ended' if state=='full' else 'no_longer_active');continue
+                reason='full_or_ended' if state=='full' else ('before_min_lecture_time' if not lecture_time_allowed(rec['row'],self.min_lecture_time) else 'no_longer_active')
+                self.ledger.put(rec['row'],state,reason);continue
             if rec['next_check']>time.time() or not campus_allowed(rec['row'],self.campuses):continue
             if timestamp(rec['row']['TimeSigningUp'])-now>180:continue
             if not self.execute:continue
             self.ledger.put(rec['row'],'inflight','worker_started')
             self.futures[rec['id']]=(self.pool.submit(self.work,rec['row']),rec['row'])
     def work(self,row):
-        try:return attempt(self.client(),row,campuses=self.campuses,levels=self.levels)
+        try:return attempt(self.client(),row,campuses=self.campuses,levels=self.levels,min_lecture_time=self.min_lecture_time)
         except AuthenticationNeedsInteraction as e:return {'state':'needs_verification','reason':'iam_'+e.method}
         except SessionExpired:return {'state':'retry','reason':'session_expired'}
         except Exception as e:return {'state':'retry','reason':type(e).__name__}

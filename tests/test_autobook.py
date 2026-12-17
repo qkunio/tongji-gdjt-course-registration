@@ -245,3 +245,156 @@ class QualificationIsolationTests(unittest.TestCase):
         r.client=lambda **kw:C();r.scan()
         self.assertEqual(r.ledger.get('bad')['state'],'retry')
         self.assertEqual(r.ledger.get('good')['state'],'queued')
+
+
+class MinLectureTimeTests(unittest.TestCase):
+    def test_boundary_and_omitted_filter(self):
+        from autobook import parse_min_lecture_time, lecture_time_allowed, candidate
+
+        cutoff = parse_min_lecture_time('2026-12-18 00:00:00')
+        self.assertEqual(cutoff, parse_min_lecture_time('2026-12-18'))
+        self.assertIsNone(parse_min_lecture_time(None))
+        self.assertIsNone(parse_min_lecture_time(''))
+
+        base_row = {
+            'DataId': 'lec1',
+            'ClassLevel': '1',
+            'LectureHallStatus': 3,
+            'LectureTimeEnd': '2026-12-20T20:00:00',
+            'TimeSigningUp': '2026-12-15T12:00:00',
+            'CampusCodeName': '四平路校区',
+        }
+        before = dict(base_row, LectureTimeStart='2026-12-17T23:59:59')
+        exact = dict(base_row, LectureTimeStart='2026-12-18T00:00:00')
+        after = dict(base_row, LectureTimeStart='2026-12-18T18:30:00')
+        missing = dict(base_row)
+
+        self.assertFalse(lecture_time_allowed(before, cutoff))
+        self.assertTrue(lecture_time_allowed(exact, cutoff))
+        self.assertTrue(lecture_time_allowed(after, cutoff))
+        self.assertFalse(lecture_time_allowed(missing, cutoff))
+        self.assertTrue(lecture_time_allowed(before, None))
+        self.assertTrue(lecture_time_allowed(missing, None))
+
+        now_ts = parse_min_lecture_time('2026-12-11 12:00:00')
+        self.assertFalse(candidate(before, now=now_ts, levels=('1',), min_lecture_time=cutoff))
+        self.assertTrue(candidate(exact, now=now_ts, levels=('1',), min_lecture_time=cutoff))
+        self.assertTrue(candidate(before, now=now_ts, levels=('1',), min_lecture_time=None))
+
+    def test_scan_and_attempt_enforce_min_lecture_time(self):
+        import json
+        from autobook import Runner, parse_min_lecture_time
+
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t)
+            (p / 'config.json').write_text(
+                json.dumps(
+                    {
+                        'session': {'pg_asp_session_id': 'mock'},
+                        'filter': {
+                            'campuses': ['四平路'],
+                            'levels': ['校级'],
+                            'min_lecture_time': '2026-12-18 00:00:00',
+                        },
+                        'targets': [],
+                    }
+                )
+            )
+            r = Runner(p, execute=False)
+            self.addCleanup(r.close)
+
+            rows = [
+                {
+                    'DataId': 'early',
+                    'ClassLevel': '1',
+                    'LectureHallStatus': 1,
+                    'LectureTimeStart': '2026-12-17T23:59:59',
+                    'LectureTimeEnd': '2026-12-19T20:00:00',
+                    'TimeSigningUp': '2026-12-10T12:00:00',
+                    'Cathedra': 'Early',
+                },
+                {
+                    'DataId': 'ontime',
+                    'ClassLevel': '1',
+                    'LectureHallStatus': 1,
+                    'LectureTimeStart': '2026-12-18T00:00:00',
+                    'LectureTimeEnd': '2026-12-19T20:00:00',
+                    'TimeSigningUp': '2026-12-10T12:00:00',
+                    'Cathedra': 'OnTime',
+                },
+            ]
+
+            class C(Fake):
+                server_offset = 0
+
+                def get_lecture_list(self, **kw):
+                    return {'state': 'success', 'data': {'row': [x.copy() for x in rows] if kw['status'] == 1 else []}}
+
+                def get_lecture_detail(self, did):
+                    match = next(x for x in rows if x['DataId'] == did)
+                    return {'state': 'success', 'data': dict(match, CampusCodeName='四平路校区')}
+
+            r.client = lambda **kw: C()
+            r.scan()
+            self.assertIsNone(r.ledger.get('early'))
+            self.assertEqual(r.ledger.get('ontime')['state'], 'queued')
+
+            # attempt() also blocks if detail time moves earlier than min_lecture_time
+            c_early = Fake(campus='四平路校区')
+            c_early.get_lecture_detail = lambda did: {
+                'state': 'success',
+                'data': {
+                    'ClassLevel': '1',
+                    'CampusCodeName': '四平路校区',
+                    'LectureHallStatus': 1,
+                    'LectureTimeStart': '2026-12-17T23:59:59',
+                    'TimeSigningUp': '2026-12-10T12:00:00',
+                },
+            }
+            res = attempt(
+                c_early,
+                {'DataId': 'x'},
+                sleep=lambda _: None,
+                campuses=('四平路',),
+                levels=('1',),
+                min_lecture_time=parse_min_lecture_time('2026-12-18 00:00:00'),
+            )
+            self.assertEqual(res, {'state': 'excluded', 'reason': 'before_min_lecture_time'})
+            self.assertEqual(c_early.posts, 0)
+
+
+class ListDetailTests(unittest.TestCase):
+    runner=ResilienceTests.runner
+
+    def test_missing_end_time_and_reopened_seat(self):
+        r=self.runner()
+        row=PolicyTests().row(LectureHallStatus=2)
+        end=row.pop('LectureTimeEnd')
+        class C(Fake):
+            server_offset=0
+            def get_lecture_list(self,**kw):
+                return {'state':'success','data':{'row':[row.copy()] if kw['status']==row['LectureHallStatus'] else []}}
+            def get_lecture_detail(self,did):
+                return {'state':'success','data':dict(row,LectureTimeEnd=end)}
+        r.client=lambda **kw:C()
+        r.scan()
+        self.assertEqual(r.ledger.get('x')['state'],'full')
+        row['LectureHallStatus']=1
+        r.scan()
+        self.assertEqual(r.ledger.get('x')['state'],'queued')
+        self.assertEqual(r.ledger.get('x')['row']['LectureTimeEnd'],end)
+
+    def test_future_opening_uses_detail_and_waits_for_credentials(self):
+        r=self.runner()
+        row=PolicyTests().row(TimeSigningUp=(datetime.now(timezone.utc)+timedelta(hours=2)).isoformat())
+        end=row.pop('LectureTimeEnd')
+        class C(Fake):
+            server_offset=0
+            def get_lecture_list(self,**kw):
+                return {'state':'success','data':{'row':[row.copy()] if kw['status']==3 else []}}
+            def get_lecture_detail(self,did):
+                return {'state':'success','data':dict(row,LectureTimeEnd=end)}
+            def set_credentials(self,did):raise AssertionError('too early')
+        r.client=lambda **kw:C()
+        r.scan()
+        self.assertEqual(r.ledger.get('x')['state'],'queued')
